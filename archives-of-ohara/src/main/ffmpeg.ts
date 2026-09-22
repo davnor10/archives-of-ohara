@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { existsSync } from 'fs'
 import { join } from 'path'
+import { setPriority } from 'os'
 import { app } from 'electron'
 
 function getFfmpegPath(): string {
@@ -26,6 +27,7 @@ export interface MediaStream {
   codecType: 'video' | 'audio' | 'subtitle'
   codecName: string
   lang?: string
+  tenBit?: boolean
 }
 
 function parseStreams(stderr: string): MediaStream[] {
@@ -33,14 +35,15 @@ function parseStreams(stderr: string): MediaStream[] {
   // Match lines like: Stream #0:0(eng): Video: hevc (Main), ...
   //                   Stream #0:1(jpn): Audio: dts (DTS), ...
   //                   Stream #0:2: Subtitle: subrip, ...
-  const re = /Stream #\d+:(\d+)(?:\(([^)]+)\))?\s*(?:\[.*?\])?\s*:\s*(Video|Audio|Subtitle):\s*(\w+)/gi
+  const re = /Stream #\d+:(\d+)(?:\(([^)]+)\))?\s*(?:\[.*?\])?\s*:\s*(Video|Audio|Subtitle):\s*(\w+)(.*)/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(stderr)) !== null) {
     streams.push({
       index: parseInt(m[1]),
       codecType: m[3].toLowerCase() as MediaStream['codecType'],
       codecName: m[4].toLowerCase(),
-      lang: m[2]
+      lang: m[2],
+      tenBit: /p1[02]/.test(m[5]) // e.g. yuv420p10le
     })
   }
   return streams
@@ -84,6 +87,9 @@ export function probeStreams(filePath: string): Promise<MediaStream[]> {
   })
 }
 
+// Chromium can't decode 10-bit H.264 (Hi10P) — it renders garbage or errors out
+const isHi10p = (s: MediaStream): boolean => s.codecName === 'h264' && !!s.tenBit
+
 const NATIVE_VIDEO = new Set(['h264', 'avc', 'vp8', 'vp9', 'theora', 'av1'])
 const NATIVE_AUDIO = new Set(['aac', 'mp3', 'flac', 'vorbis', 'opus', 'pcm_s16le', 'pcm_u8', 'mp2'])
 
@@ -95,7 +101,7 @@ export function needsTranscode(streams: MediaStream[], audioIdx = 0): boolean {
   // If ffmpeg ran but found nothing, the codec is unknown — transcode rather than risk SRC_NOT_SUPPORTED
   if (!video && audioStreams.length === 0) return true
 
-  const badVideo = video ? !NATIVE_VIDEO.has(video.codecName) : false
+  const badVideo = video ? !NATIVE_VIDEO.has(video.codecName) || isHi10p(video) : false
   const badAudio = audio ? !NATIVE_AUDIO.has(audio.codecName) : false
   const trackSwitch = audioIdx > 0
 
@@ -107,21 +113,20 @@ export interface TranscodeOpts {
   startSec?: number
 }
 
-// H.264 can be stream-copied into frag-MP4 cleanly. HEVC/AV1/VP9 cannot — Chromium's media
-// pipeline requires hardware decode support for those, which is not guaranteed on all systems.
-// Re-encode to H.264 instead, using -hwaccel auto to GPU-accelerate the input decode.
+// H.264 (8-bit) and AV1 can be stream-copied into frag-MP4 cleanly. HEVC cannot — Chromium only
+// decodes it in hardware, and VAAPI is unavailable on many setups (e.g. hybrid NVIDIA laptops).
+// Re-encode everything else to H.264.
 const COPY_VIDEO = new Set(['h264', 'avc', 'av1'])
 
 // Spawns ffmpeg transcoding to fragmented MP4 piped to stdout.
 export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, streams?: MediaStream[]) {
   const { audioIdx = 0, startSec } = opts
-  // Cap at 4 threads globally — limits both HEVC decoder and H.264 encoder,
-  // preventing CPU starvation of the Electron event loop.
-  const args: string[] = ['-hide_banner', '-loglevel', 'error', '-threads', '4']
+  // No thread cap: decoding 4K 10-bit HEVC is the bottleneck and a 4-thread cap made it
+  // ~1.3x realtime (stalls). The process runs at lower OS priority instead, so the UI stays smooth.
+  const args: string[] = ['-hide_banner', '-loglevel', 'error']
 
-  const videoCodec = streams?.find((s) => s.codecType === 'video')?.codecName ?? ''
-  const willCopy = COPY_VIDEO.has(videoCodec)
-
+  const video = streams?.find((s) => s.codecType === 'video')
+  const willCopy = !!video && COPY_VIDEO.has(video.codecName) && !isHi10p(video)
 
   if (startSec && startSec > 0) args.push('-ss', String(startSec))
   args.push('-i', filePath)
@@ -131,11 +136,15 @@ export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, strea
   if (willCopy) {
     args.push('-c:v', 'copy')
   } else {
-    // ultrafast uses ~3x less CPU than veryfast — safe for real-time HEVC decode + H.264 encode
+    // Downscale anything above 1080p: a 4K re-encode barely kept up in real time, and Chromium
+    // then had to software-decode 4K H.264 on top of it. 1080p is ~4x cheaper on both ends.
+    // superfast (not ultrafast): ultrafast disables x264's deblocking filter and scene-cut
+    // detection, which shows up as blocky smears after cuts and in dark scenes.
     // -g 48: keyframe every 48 frames (~2 s at 24 fps) so frag_keyframe creates small fragments
     // without this libx264 defaults to keyint=250 (~10 s) which causes visible 10-second jumps
-    args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '23', '-preset', 'ultrafast',
-      '-g', '48', '-keyint_min', '24', '-threads', '0')
+    args.push('-vf', "scale=-2:'min(1080,ih)'",
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '21', '-preset', 'superfast',
+      '-g', '48', '-keyint_min', '24')
   }
 
   args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2')
@@ -149,6 +158,7 @@ export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, strea
   args.push('-f', 'mp4', 'pipe:1')
 
   const proc = spawn(getFfmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  try { if (proc.pid) setPriority(proc.pid, 10) } catch { /* not permitted — run at normal priority */ }
   // Caller is responsible for draining proc.stderr to prevent pipe stalls
   return proc
 }

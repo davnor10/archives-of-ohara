@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { MediaItem, Episode, AppSettings, Tag } from '../../../preload/index.d'
+import type { MediaItem, Episode, AppSettings, Tag, OrphanEntry } from '../../../preload/index.d'
 
 interface AppStore {
   shows: MediaItem[]
@@ -14,6 +14,7 @@ interface AppStore {
   tags: Tag[]
   mediaTags: Record<number, number[]>
   bookmarks: Record<string, number> // path → timestamp_seconds
+  orphans: OrphanEntry[] | null // missing-file entries awaiting the user's decision
 
   loadShows: () => Promise<void>
   loadMovies: () => Promise<void>
@@ -23,6 +24,9 @@ interface AppStore {
   loadNextEpisodes: () => Promise<void>
   setEpisodeWatched: (showId: number, episodePath: string, watched: boolean) => void
   scanMedia: () => Promise<void>
+  checkOrphans: () => Promise<OrphanEntry[]>
+  dismissOrphans: () => void
+  cleanOrphans: (episodeIds: number[], movieIds: number[]) => Promise<void>
   fetchTmdb: () => Promise<void>
   loadSettings: () => Promise<void>
   saveSettings: (data: Partial<AppSettings>) => Promise<void>
@@ -53,6 +57,7 @@ export const useStore = create<AppStore>((set, get) => ({
   tags: [],
   mediaTags: {},
   bookmarks: {},
+  orphans: null,
 
   loadShows: async () => {
     if (get().shows.length > 0) return
@@ -108,6 +113,21 @@ export const useStore = create<AppStore>((set, get) => ({
     } finally {
       set({ isScanning: false })
     }
+    await get().checkOrphans()
+  },
+
+  checkOrphans: async () => {
+    const orphans = await window.api.getOfflineEntries()
+    set({ orphans: orphans.length > 0 ? orphans : null })
+    return orphans
+  },
+
+  dismissOrphans: () => set({ orphans: null }),
+
+  cleanOrphans: async (episodeIds: number[], movieIds: number[]) => {
+    await window.api.cleanOrphans(episodeIds, movieIds)
+    set({ orphans: null, shows: [], movies: [], others: [], episodes: {}, nextEpisodes: {} })
+    await Promise.all([get().loadShows(), get().loadMovies(), get().loadOthers(), get().loadNextEpisodes(), get().loadBookmarks()])
   },
 
   fetchTmdb: async () => {

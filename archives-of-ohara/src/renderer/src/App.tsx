@@ -7,6 +7,7 @@ import LoadingOverlay from './components/LoadingOverlay'
 import SetSailModal from './components/SetSailModal'
 import UpdateModal from './components/UpdateModal'
 import GettingStartedModal from './components/GettingStartedModal'
+import OrphanModal from './components/OrphanModal'
 import SeriesScreen from './screens/SeriesScreen'
 import MoviesScreen from './screens/MoviesScreen'
 import PlayerScreen from './screens/PlayerScreen'
@@ -19,7 +20,7 @@ function AppRoutes() {
   const [updateInfo, setUpdateInfo] = useState<{ version: string; ready: boolean } | null>(null)
   const [welcomeOpen, setWelcomeOpen] = useState(false)
   const [settingsReady, setSettingsReady] = useState(false)
-  const { loadTags, loadMediaTags, loadSettings, loadBookmarks, scanMedia, saveSettings, settings } = useStore()
+  const { loadTags, loadMediaTags, loadSettings, loadBookmarks, scanMedia, saveSettings, settings, orphans, dismissOrphans, loadShows, loadMovies, loadOthers, loadNextEpisodes } = useStore()
 
   useEffect(() => {
     loadTags()
@@ -30,8 +31,9 @@ function AppRoutes() {
       const s = useStore.getState().settings
       if (!s.has_seen_welcome) setWelcomeOpen(true)
       setSettingsReady(true)
+      if (s.auto_scan_on_launch !== false) scanMedia()
+      else Promise.all([loadShows(), loadMovies(), loadOthers(), loadNextEpisodes()])
     })
-    scanMedia()
   }, [])
 
   useEffect(() => {
@@ -100,6 +102,8 @@ function AppRoutes() {
           onIgnore={() => setUpdateInfo(null)}
         />
       )}
+
+      {orphans && <OrphanModal orphans={orphans} onClose={dismissOrphans} />}
 
       {welcomeOpen && (
         <GettingStartedModal

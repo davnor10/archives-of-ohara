@@ -3,7 +3,7 @@ import { autoUpdater } from 'electron-updater'
 import { join, dirname, basename, extname } from 'path'
 import { readdirSync, readFileSync, existsSync, statSync, createReadStream } from 'fs'
 import db from './db'
-import { scanMedia, cleanOrphans } from './scanner'
+import { scanMedia, cleanOrphans, underRoot, onlineRoots } from './scanner'
 import { fetchTmdbMetadata, searchTmdb, applyTmdbEntry } from './tmdb'
 import { extractSubtitle, getCachedStreams, getCachedDuration, needsTranscode, spawnTranscode } from './ffmpeg'
 import type { TranscodeOpts } from './ffmpeg'
@@ -32,20 +32,24 @@ const MIME_MAP: Record<string, string> = {
 }
 
 
-function nodeStreamToWeb<T extends NodeJS.ReadableStream>(
-  nodeStream: T,
+// Pull-based: pauses the source when the consumer's queue is full and destroys it on cancel.
+// Without this, every range request read to EOF at full disk speed even after Chromium dropped it.
+function nodeStreamToWeb(
+  nodeStream: NodeJS.ReadableStream & { destroy(): void },
   onCancel?: () => void
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller) {
       nodeStream.on('data', (chunk: Buffer) => {
-        try { controller.enqueue(new Uint8Array(chunk)) } catch { onCancel?.() }
+        try { controller.enqueue(new Uint8Array(chunk)) } catch { return }
+        if ((controller.desiredSize ?? 0) <= 0) nodeStream.pause()
       })
       nodeStream.on('end', () => { try { controller.close() } catch { /* already closed */ } })
       nodeStream.on('error', (err) => { try { controller.error(err) } catch { /* already closed */ } })
     },
-    cancel() { onCancel?.() }
-  })
+    pull() { nodeStream.resume() },
+    cancel() { nodeStream.destroy(); onCancel?.() }
+  }, new ByteLengthQueuingStrategy({ highWaterMark: 2 * 1024 * 1024 }))
 }
 
 // ── Subtitle helpers ─────────────────────────────────────────────────────────
@@ -156,6 +160,8 @@ app.whenReady().then(async () => {
       const filePath = urlObj.searchParams.get('path') ?? ''
       const audioIdx = parseInt(urlObj.searchParams.get('audioIdx') ?? '0', 10) || 0
       const startSec = parseFloat(urlObj.searchParams.get('startSec') ?? '0') || 0
+      // Set by the player when direct play failed — route through ffmpeg instead
+      const forceTranscode = urlObj.searchParams.get('transcode') === '1'
 
       if (!filePath || !existsSync(filePath)) {
         console.warn('[media] Not found (drive disconnected or file moved):', filePath ? basename(filePath) : '(no path)')
@@ -178,26 +184,29 @@ app.whenReady().then(async () => {
             } catch { /* ignore */ }
           }
 
-          if (ALWAYS_TRANSCODE_EXTS.has(ext) || needsTranscode(streams, audioIdx)) {
+          if (ALWAYS_TRANSCODE_EXTS.has(ext) || forceTranscode || needsTranscode(streams, audioIdx)) {
             const proc = spawnTranscode(filePath, { audioIdx, startSec } as TranscodeOpts, streams)
             // Collect stderr and count stdout bytes.
             // Only surface an error if < 64KB was produced — the ftyp box is ~24
             // bytes and is written before encoding starts, so a tiny byte count
             // means the encoder failed. Large output means the movie was playing
             // and the non-zero exit is just stream-close cleanup noise.
+            // Never report a process we killed (seek / track switch / exit): ffmpeg
+            // exits 255 on SIGTERM, which used to flash a bogus error on every seek.
             const stderrBuf: Buffer[] = []
             let stdoutBytes = 0
+            let cancelled = false
             proc.stderr?.on('data', (c: Buffer) => stderrBuf.push(c))
             proc.stdout.on('data', (c: Buffer) => { stdoutBytes += c.length })
             proc.on('close', (code) => {
-              if (code !== 0 && code !== null && stdoutBytes < 65536) {
+              if (!cancelled && code !== 0 && code !== null && stdoutBytes < 65536) {
                 const detail = Buffer.concat(stderrBuf).toString('utf-8').trim()
                 const lastLine = detail.split('\n').filter(Boolean).pop() ?? detail
                 console.error(`[ffmpeg] Transcode failed (code ${code}) for ${basename(filePath)}: ${lastLine}`)
                 BrowserWindow.getAllWindows()[0]?.webContents.send('transcode-error', detail || `ffmpeg exited with code ${code}`)
               }
             })
-            const stream = nodeStreamToWeb(proc.stdout, () => { try { proc.kill() } catch { /* ignore */ } })
+            const stream = nodeStreamToWeb(proc.stdout, () => { cancelled = true; try { proc.kill() } catch { /* ignore */ } })
             return new Response(stream, {
               status: 200,
               headers: {
@@ -317,19 +326,27 @@ app.whenReady().then(async () => {
     return db.prepare(`SELECT * FROM media_items WHERE type=? AND (is_loose=0 OR is_loose IS NULL) ORDER BY title ASC`).all(type)
   })
 
+  // Only entries whose library root is currently mounted — files on an unplugged drive
+  // are "offline", not deleted, and must never be offered for cleanup.
   ipcMain.handle('get-offline-entries', () => {
-    type EpRow = { id: number; path: string; title: string | null; show_title: string }
-    type MovieRow = { id: number; path: string; title: string }
-    const eps = db.prepare(`
-      SELECT e.id, e.path, e.title, m.title as show_title
+    type EpRow = { id: number; path: string; title: string | null; show_id: number; show_title: string; season: number; episode_number: number | null }
+    type MovieRow = { id: number; path: string; title: string; is_loose: number }
+    const getSetting = db.prepare<[string], { value: string }>('SELECT value FROM settings WHERE key=?')
+    const showRoots = onlineRoots(JSON.parse(getSetting.get('show_paths')?.value ?? '[]'))
+    const movieRoots = onlineRoots(JSON.parse(getSetting.get('movie_paths')?.value ?? '[]'))
+    const eps = (db.prepare(`
+      SELECT e.id, e.path, e.title, e.show_id, e.season, e.episode_number, COALESCE(m.title_override, m.title) as show_title
       FROM episodes e JOIN media_items m ON m.id=e.show_id
-      WHERE e.missing_count>0 ORDER BY m.title, e.season, e.episode_number
-    `).all() as EpRow[]
-    const movies = db.prepare(`
-      SELECT id, path, title FROM media_items WHERE type='movie' AND missing_count>0 ORDER BY title
-    `).all() as MovieRow[]
+      WHERE e.missing_count>0 ORDER BY show_title, e.season, e.episode_number
+    `).all() as EpRow[]).filter((e) => underRoot(e.path, showRoots))
+    const movies = (db.prepare(`
+      SELECT id, path, COALESCE(title_override, title) as title, is_loose FROM media_items WHERE type='movie' AND missing_count>0 ORDER BY title
+    `).all() as MovieRow[]).filter((m) => underRoot(m.path, m.is_loose ? showRoots : movieRoots))
     return [
-      ...eps.map((e) => ({ id: e.id, type: 'episode' as const, title: e.title ?? '', path: e.path, missingCount: 1, showTitle: e.show_title })),
+      ...eps.map((e) => ({
+        id: e.id, type: 'episode' as const, title: e.title ?? '', path: e.path, missingCount: 1,
+        showId: e.show_id, showTitle: e.show_title, season: e.season, episodeNumber: e.episode_number,
+      })),
       ...movies.map((m) => ({ id: m.id, type: 'movie' as const, title: m.title, path: m.path, missingCount: 1 })),
     ]
   })

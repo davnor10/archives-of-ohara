@@ -8,7 +8,10 @@ export interface OrphanEntry {
   title: string
   path: string
   missingCount: number
+  showId?: number
   showTitle?: string
+  season?: number
+  episodeNumber?: number | null
 }
 
 
@@ -214,7 +217,7 @@ function scanMovies(rootPaths: string[], now: string): void {
   }
 }
 
-function underRoot(filePath: string, roots: string[]): boolean {
+export function underRoot(filePath: string, roots: string[]): boolean {
   return roots.some((r) => {
     const root = (r.endsWith('/') || r.endsWith('\\')) ? r : r + '/'
     return filePath.startsWith(root)
@@ -254,7 +257,20 @@ function checkOrphans(showRoots: string[], movieRoots: string[]): void {
   }
 }
 
+// A root that doesn't exist or is empty is treated as an unmounted drive, not as deleted files
+export function onlineRoots(roots: string[]): string[] {
+  return roots.filter((r) => safeReadDir(r).length > 0)
+}
+
+// Removes the entries plus their bookmarks. Watch history lives on the rows themselves
+// (episodes.watched, media_items.last_watched_at), so it goes with them.
 export function cleanOrphans(episodeIds: number[], movieIds: number[]): void {
+  const delBookmarks = (table: string, ids: number[]): void => {
+    const del = db.prepare(`DELETE FROM bookmarks WHERE media_path=(SELECT path FROM ${table} WHERE id=?)`)
+    db.transaction(() => { for (const id of ids) del.run(id) })()
+  }
+  delBookmarks('episodes', episodeIds)
+  delBookmarks('media_items', movieIds)
   if (episodeIds.length) {
     const del = db.prepare('DELETE FROM episodes WHERE id=?')
     db.transaction(() => { for (const id of episodeIds) del.run(id) })()

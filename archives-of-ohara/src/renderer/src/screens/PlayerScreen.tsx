@@ -26,6 +26,10 @@ const HIDE_DELAY = 3000
 // Grace period before declaring a file genuinely missing — a slow-to-mount
 // storage device can look identical to a deleted file for the first few seconds.
 const NOT_FOUND_RETRY_DELAYS_MS = [1000, 2000, 3000]
+// How long an error must persist (no playback progress) before it is shown
+const ERROR_GRACE_MS = 2500
+// A second failure within this window after an automatic recovery is shown instead of retried
+const RECOVERY_WINDOW_MS = 15000
 
 function formatTime(sec: number): string {
   if (!isFinite(sec) || isNaN(sec)) return '0:00'
@@ -36,10 +40,12 @@ function formatTime(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-function mediaUrl(filePath: string, audioIdx = 0, startSec = 0): string {
+function mediaUrl(filePath: string, audioIdx = 0, startSec = 0, forceTranscode = false, retry = 0): string {
   if (!filePath) return ''
   const params = new URLSearchParams({ path: filePath, audioIdx: String(audioIdx) })
   if (startSec > 0) params.set('startSec', String(startSec))
+  if (forceTranscode) params.set('transcode', '1')
+  if (retry > 0) params.set('r', String(retry)) // forces a fresh request when nothing else changed
   return `media://local/?${params.toString()}`
 }
 
@@ -113,6 +119,10 @@ export default function PlayerScreen() {
   const [bookmarkToast, setBookmarkToast] = useState(false)
   const [isTranscoded, setIsTranscoded] = useState(false)
   const [seekOffset, setSeekOffset] = useState(0)
+  const [forceTranscode, setForceTranscode] = useState(false) // direct play failed — go through ffmpeg
+  const [retryKey, setRetryKey] = useState(0)
+  const recoveredAtRef = useRef(0)
+  const errorCheckIdRef = useRef(0)
   const [showFrozenFrame, setShowFrozenFrame] = useState(false)
   const endedRef = useRef(false)
   const seekingRef = useRef(false)
@@ -131,7 +141,7 @@ export default function PlayerScreen() {
   const playingRef = useRef(false)
   const autoSubDoneRef = useRef(false)
 
-  const src = mediaUrl(path, activeAudioIdx, isTranscoded ? seekOffset : 0)
+  const src = mediaUrl(path, activeAudioIdx, isTranscoded ? seekOffset : 0, forceTranscode, retryKey)
 
   // ── Sync play/pause/volume/speed to the video element ─────────────────────
   useEffect(() => {
@@ -189,16 +199,34 @@ export default function PlayerScreen() {
     seekingRef.current = false
     notFoundCheckIdRef.current++ // invalidate any in-flight "not found" retry checks from the previous path
     setSeekOffset(0)
+    setForceTranscode(false)
+    recoveredAtRef.current = 0
     window.api.getDuration(path).then((dur) => { if (dur > 0) setDuration(dur) })
     window.api.needsTranscode(path, 0).then(setIsTranscoded)
   }, [path])
 
+  // ── Deferred error reporting ───────────────────────────────────────────────
+  // Seeks and stream restarts throw transient errors that resolve on their own, so only
+  // show an error if, after a grace period, the same stream is still stuck.
+  const reportError = useCallback((msg: string) => {
+    const id = ++errorCheckIdRef.current
+    const src0 = videoRef.current?.currentSrc
+    const t0 = videoRef.current?.currentTime ?? 0
+    setTimeout(() => {
+      const v = videoRef.current
+      if (!v || id !== errorCheckIdRef.current) return // superseded, or playback recovered (canplay)
+      if (v.currentSrc !== src0) return // stream restarted since (seek / track switch)
+      if (!v.error && v.currentTime !== t0) return // playing fine
+      setVideoError(msg)
+    }, ERROR_GRACE_MS)
+  }, [])
+
   // ── Listen for ffmpeg transcode errors from the main process ──────────────
   useEffect(() => {
     return window.api.onTranscodeError((errMsg) => {
-      setVideoError(`Playback failed - transcode error:\n${errMsg}`)
+      reportError(`Playback failed - transcode error:\n${errMsg}`)
     })
-  }, [])
+  }, [reportError])
 
   // ── Load streams (audio tracks + subtitle tracks) ──────────────────────────
   useEffect(() => {
@@ -457,7 +485,7 @@ export default function PlayerScreen() {
     seekingRef.current = true
     setSeekOffset(Math.floor(actualSec))
     setActiveAudioIdx(idx)
-    window.api.needsTranscode(path, idx).then(setIsTranscoded)
+    window.api.needsTranscode(path, idx).then((t) => setIsTranscoded(t || forceTranscode))
   }
 
   // ── Keyboard shortcuts ─────────────────────────────────────────────────────
@@ -553,6 +581,7 @@ export default function PlayerScreen() {
           crossOrigin="anonymous"
           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block', objectFit: 'contain' }}
           onCanPlay={(e) => {
+            errorCheckIdRef.current++ // cancel any pending deferred error — the stream recovered
             setVideoError(null)
             setShowFrozenFrame(false)
             const isSeeking = seekingRef.current
@@ -589,30 +618,40 @@ export default function PlayerScreen() {
 
             seekingRef.current = false
             setShowFrozenFrame(false)
-            if (code === 2) {
-              // The file may simply not be reachable yet (e.g. an external drive still
-              // mounting), so retry the existence check a few times before giving up —
-              // avoids flashing an error for what is really just a slow drive.
-              const checkId = ++notFoundCheckIdRef.current
-              const check = (attempt: number): void => {
-                window.api.fileExists(path).then((exists) => {
-                  if (checkId !== notFoundCheckIdRef.current) return // path changed or a newer check superseded this one
-                  if (exists) {
-                    setVideoError(`NETWORK: ${msg}`)
-                    return
-                  }
+            const at = Math.floor(seekOffset + el.currentTime)
+            const labels: Record<number, string> = { 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' }
+            // The file may simply not be reachable yet (e.g. an external drive still
+            // mounting), so retry the existence check a few times before giving up —
+            // avoids flashing an error for what is really just a slow drive.
+            const checkId = ++notFoundCheckIdRef.current
+            const check = (attempt: number): void => {
+              window.api.fileExists(path).then((exists) => {
+                if (checkId !== notFoundCheckIdRef.current) return // path changed or a newer check superseded this one
+                if (!exists) {
                   if (attempt < NOT_FOUND_RETRY_DELAYS_MS.length) {
                     setTimeout(() => check(attempt + 1), NOT_FOUND_RETRY_DELAYS_MS[attempt])
-                    return
+                  } else {
+                    setVideoError(`Content not found.\n\nCheck that your storage device is connected, then try again.\n\n${path}`)
                   }
-                  setVideoError(`Content not found.\n\nCheck that your storage device is connected, then try again.\n\n${path}`)
-                })
-              }
-              check(0)
-              return
+                  return
+                }
+                // One automatic recovery before bothering the user: restart the stream at the current
+                // position, via ffmpeg if direct play is what failed (e.g. an MP4 whose H.264 stream
+                // Chromium's decoder rejects but ffmpeg can remux).
+                if (Date.now() - recoveredAtRef.current > RECOVERY_WINDOW_MS) {
+                  recoveredAtRef.current = Date.now()
+                  console.warn(`[player] ${code}: ${msg} — recovering at ${at}s${isTranscoded ? '' : ' via transcode'}`)
+                  seekingRef.current = true
+                  lastSeekTimeRef.current = Date.now()
+                  if (!isTranscoded) { setForceTranscode(true); setIsTranscoded(true) }
+                  setSeekOffset(at)
+                  setRetryKey((k) => k + 1)
+                  return
+                }
+                reportError(`${labels[code] ?? `Error ${code}`}: ${msg}`)
+              })
             }
-            const labels: Record<number, string> = { 2: 'NETWORK', 3: 'DECODE', 4: 'SRC_NOT_SUPPORTED' }
-            setVideoError(`${labels[code] ?? `Error ${code}`}: ${msg}`)
+            check(0)
           }}
           onTimeUpdate={(e) => {
             const t = seekOffset + e.currentTarget.currentTime

@@ -2,8 +2,6 @@ import { useEffect, useState } from 'react'
 import { useStore } from '../store'
 import PageWrapper from '../components/PageWrapper'
 import { tagColor } from '../components/TagPicker'
-import OrphanModal from '../components/OrphanModal'
-import type { OrphanEntry } from '../../../preload/index.d'
 
 
 const DARK_THEMES = [
@@ -34,7 +32,7 @@ type CategoryId = typeof CATEGORIES[number]['id']
 
 
 export default function SettingsScreen() {
-  const { settings, loadSettings, saveSettings, scanMedia, fetchTmdb, isScanning, isFetchingTmdb, tags, addTag, deleteTag } = useStore()
+  const { settings, loadSettings, saveSettings, scanMedia, fetchTmdb, isScanning, isFetchingTmdb, tags, addTag, deleteTag, checkOrphans } = useStore()
 
   const [activeCategory, setActiveCategory] = useState<CategoryId>('library')
   const [showPaths, setShowPaths] = useState<string[]>([])
@@ -42,7 +40,7 @@ export default function SettingsScreen() {
   const [tmdbKey, setTmdbKey] = useState('')
   const [newTagName, setNewTagName] = useState('')
   const [tagError, setTagError] = useState('')
-  const [orphans, setOrphans] = useState<OrphanEntry[] | null>(null)
+  const [noOrphansFound, setNoOrphansFound] = useState(false)
   const [orphanChecking, setOrphanChecking] = useState(false)
   const [appVersion, setAppVersion] = useState('')
   const [updateStatus, setUpdateStatus] = useState<'idle' | 'checking' | 'available' | 'downloaded' | 'up-to-date' | 'error' | 'dev'>('idle')
@@ -252,8 +250,7 @@ export default function SettingsScreen() {
               onClick={async () => {
                 setOrphanChecking(true)
                 try {
-                  const entries = await window.api.getOfflineEntries()
-                  setOrphans(entries)
+                  setNoOrphansFound((await checkOrphans()).length === 0)
                 } finally {
                   setOrphanChecking(false)
                 }
@@ -261,7 +258,7 @@ export default function SettingsScreen() {
             >
               {orphanChecking ? '⟳ Checking…' : '⚠ Clean missing files'}
             </button>
-            {orphans !== null && orphans.length === 0 && (
+            {noOrphansFound && (
               <div className="settings-status-msg settings-status-msg--muted" style={{ marginTop: 10, marginBottom: 0 }}>
                 ✓ No missing files found on connected drives.
               </div>
@@ -271,6 +268,21 @@ export default function SettingsScreen() {
           {/* Library Actions Section */}
           <div className="settings-section">
             <div className="settings-section-title">Library Actions</div>
+            <div className="settings-field">
+              <label className="settings-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_scan_on_launch !== false}
+                  onChange={(e) => saveSettings({ auto_scan_on_launch: e.target.checked })}
+                />
+                Scan library on launch
+              </label>
+              <div className="settings-hint settings-hint--sm">
+                {settings.auto_scan_on_launch !== false
+                  ? 'Your folders are scanned every time the app starts. You will be asked before any missing items are removed.'
+                  : 'The library is only scanned when you press Scan Library.'}
+              </div>
+            </div>
             <div className="settings-actions-row">
               <button className="btn btn-primary" onClick={() => scanMedia()} disabled={isScanning || isFetchingTmdb}>
                 ⟳ Scan Library
@@ -604,10 +616,6 @@ export default function SettingsScreen() {
         </>
       )}
     </PageWrapper>
-
-    {orphans && orphans.length > 0 && (
-      <OrphanModal orphans={orphans} onClose={() => setOrphans(null)} />
-    )}
     </>
   )
 }

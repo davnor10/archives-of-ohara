@@ -66,7 +66,10 @@ export interface OrphanEntry {
   title: string
   path: string
   missingCount: number
+  showId?: number
   showTitle?: string
+  season?: number
+  episodeNumber?: number | null
 }
 
 export interface Tag {
@@ -89,6 +92,7 @@ export interface AppSettings {
   ui_scale?: number
   has_seen_welcome?: boolean
   default_launch_screen?: 'shows' | 'movies'
+  auto_scan_on_launch?: boolean
 }
 
 export interface OharaAPI {
