@@ -49,7 +49,10 @@ function nodeStreamToWeb(
     },
     pull() { nodeStream.resume() },
     cancel() { nodeStream.destroy(); onCancel?.() }
-  }, new ByteLengthQueuingStrategy({ highWaterMark: 2 * 1024 * 1024 }))
+    // 16MB ~= 30s of a 4.5 Mbps transcode. The old 2MB held under 4s, so any scheduler
+    // hiccup in ffmpeg reached the decoder immediately as a stutter. ffmpeg is still paused
+    // once the queue is full, so this bounds memory without starving playback.
+  }, new ByteLengthQueuingStrategy({ highWaterMark: 16 * 1024 * 1024 }))
 }
 
 // ── Subtitle helpers ─────────────────────────────────────────────────────────

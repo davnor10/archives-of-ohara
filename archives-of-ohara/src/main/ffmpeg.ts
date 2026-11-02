@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { existsSync } from 'fs'
 import { join } from 'path'
-import { setPriority } from 'os'
+import { setPriority, cpus } from 'os'
 import { app } from 'electron'
 
 function getFfmpegPath(): string {
@@ -113,6 +113,21 @@ export interface TranscodeOpts {
   startSec?: number
 }
 
+// ── CPU budget ───────────────────────────────────────────────────────────────
+// Left unthrottled, ffmpeg took ~16 of 20 threads decoding 4K HEVC + encoding H.264.
+// That starves Chromium's own decoder and compositor threads, which miss their vsync
+// deadline — it shows up as bumpy playback with the odd torn/misplaced row, even
+// though the transcoded stream itself is bit-perfect. Capping ffmpeg keeps it ~2x
+// realtime (plenty of headroom) while leaving cores free for smooth presentation.
+// Measured on a 20-thread i7-12700H: 8 decode / 4 encode = ~10.5 cores at ~2.0x.
+// Machines with a small budget stay uncapped — hobbling them would cause real stalls.
+// ponytail: fixed 2:1 decode:encode split; raise UI_RESERVE_THREADS if video still stutters
+const UI_RESERVE_THREADS = 8
+const THREAD_BUDGET = Math.max(0, cpus().length - UI_RESERVE_THREADS)
+// 0 = ffmpeg's own "auto" (use everything)
+const DECODE_THREADS = THREAD_BUDGET >= 6 ? Math.round((THREAD_BUDGET * 2) / 3) : 0
+const ENCODE_THREADS = THREAD_BUDGET >= 6 ? Math.round(THREAD_BUDGET / 3) : 0
+
 // H.264 (8-bit) and AV1 can be stream-copied into frag-MP4 cleanly. HEVC cannot — Chromium only
 // decodes it in hardware, and VAAPI is unavailable on many setups (e.g. hybrid NVIDIA laptops).
 // Re-encode everything else to H.264.
@@ -121,13 +136,16 @@ const COPY_VIDEO = new Set(['h264', 'avc', 'av1'])
 // Spawns ffmpeg transcoding to fragmented MP4 piped to stdout.
 export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, streams?: MediaStream[]) {
   const { audioIdx = 0, startSec } = opts
-  // No thread cap: decoding 4K 10-bit HEVC is the bottleneck and a 4-thread cap made it
-  // ~1.3x realtime (stalls). The process runs at lower OS priority instead, so the UI stays smooth.
+  // Decoding 4K 10-bit HEVC is the bottleneck, so the decoder gets the larger share of the
+  // thread budget (see UI_RESERVE_THREADS). A single overall 4-thread cap was tried before and
+  // starved the decoder (~1.3x realtime); splitting decode/encode keeps it ~2x. The process
+  // also runs at lower OS priority, so the UI wins any remaining contention.
   const args: string[] = ['-hide_banner', '-loglevel', 'error']
 
   const video = streams?.find((s) => s.codecType === 'video')
   const willCopy = !!video && COPY_VIDEO.has(video.codecName) && !isHi10p(video)
 
+  args.push('-threads', String(DECODE_THREADS)) // input option: caps the decoder
   if (startSec && startSec > 0) args.push('-ss', String(startSec))
   args.push('-i', filePath)
   args.push('-map', '0:v:0')
@@ -136,15 +154,18 @@ export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, strea
   if (willCopy) {
     args.push('-c:v', 'copy')
   } else {
-    // Downscale anything above 1080p: a 4K re-encode barely kept up in real time, and Chromium
-    // then had to software-decode 4K H.264 on top of it. 1080p is ~4x cheaper on both ends.
+    // Fit inside a 1920x1080 box rather than capping height alone. Height-only capping left
+    // scope films oversized — a 3832x1384 source became 2990x1080 (3.2 Mpx, 1.6x a full 1080p
+    // frame), so both the encode and Chromium's decode did ~2.4x the necessary work and the
+    // transcode ran at only 1.73x realtime. Fitting the box gives 1920x694 and 2.19x realtime.
+    // min(1920,iw)/min(1080,ih) bounds the box by the source, so nothing is ever upscaled.
     // superfast (not ultrafast): ultrafast disables x264's deblocking filter and scene-cut
     // detection, which shows up as blocky smears after cuts and in dark scenes.
     // -g 48: keyframe every 48 frames (~2 s at 24 fps) so frag_keyframe creates small fragments
     // without this libx264 defaults to keyint=250 (~10 s) which causes visible 10-second jumps
-    args.push('-vf', "scale=-2:'min(1080,ih)'",
+    args.push('-vf', "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '21', '-preset', 'superfast',
-      '-g', '48', '-keyint_min', '24')
+      '-g', '48', '-keyint_min', '24', '-threads', String(ENCODE_THREADS))
   }
 
   args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2')

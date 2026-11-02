@@ -1387,10 +1387,13 @@ select:focus-visible,
   right: 0;
   padding: 0 20px 16px;
   background: linear-gradient(transparent, rgba(0,0,0,0.85));
-  transition: opacity 0.3s;
+  /* visibility is transitioned too so it flips only after the fade completes — an
+     opacity:0 layer is still composited over the video on every frame, which keeps
+     the player out of Chromium's cheap video path for the whole time you're watching */
+  transition: opacity 0.3s, visibility 0.3s;
 }
 
-.player-controls.hidden { opacity: 0; pointer-events: none; }
+.player-controls.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
 
 .seek-bar-wrap {
   position: relative;
