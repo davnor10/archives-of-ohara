@@ -111,6 +111,19 @@ export function needsTranscode(streams: MediaStream[], audioIdx = 0): boolean {
 export interface TranscodeOpts {
   audioIdx?: number    // 0-based index among audio streams
   startSec?: number
+  audioOffset?: number // seconds; positive = audio later, negative = audio earlier
+}
+
+// Shifts the audio against the picture. Both directions end up with audio starting at pts 0, so
+// the frag-MP4 needs no edit list. Tested against real ffmpeg by scripts/check-audio-offset.mjs.
+// ponytail: delaying leaves up to `sec` of silence after each seek, since -ss drops the earlier
+// audio; a second -itsoffset input would fix that at the cost of opening the file twice.
+export function audioOffsetFilter(sec: number): string | null {
+  if (!Number.isFinite(sec)) return null
+  const ms = Math.round(Math.abs(sec) * 1000)
+  if (ms === 0) return null
+  if (sec > 0) return `adelay=${ms}:all=1`
+  return `atrim=start=${ms / 1000},asetpts=PTS-${ms / 1000}/TB`
 }
 
 // ── CPU budget ───────────────────────────────────────────────────────────────
@@ -135,7 +148,7 @@ const COPY_VIDEO = new Set(['h264', 'avc', 'av1'])
 
 // Spawns ffmpeg transcoding to fragmented MP4 piped to stdout.
 export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, streams?: MediaStream[]) {
-  const { audioIdx = 0, startSec } = opts
+  const { audioIdx = 0, startSec, audioOffset = 0 } = opts
   // Decoding 4K 10-bit HEVC is the bottleneck, so the decoder gets the larger share of the
   // thread budget (see UI_RESERVE_THREADS). A single overall 4-thread cap was tried before and
   // starved the decoder (~1.3x realtime); splitting decode/encode keeps it ~2x. The process
@@ -168,6 +181,8 @@ export function spawnTranscode(filePath: string, opts: TranscodeOpts = {}, strea
       '-g', '48', '-keyint_min', '24', '-threads', String(ENCODE_THREADS))
   }
 
+  const audioFilter = audioOffsetFilter(audioOffset)
+  if (audioFilter) args.push('-af', audioFilter)
   args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2')
   // frag_keyframe: one MP4 fragment per keyframe — required for streaming to <video>
   // default_base_moof: correct base-data-offset in each fragment for seeks

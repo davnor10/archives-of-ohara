@@ -23,6 +23,7 @@ const FEATURES: { icon: string; title: string; desc: string }[] = [
   { icon: '🏷️', title: 'Tags & Filters', desc: 'Organize your shows and movies with built-in and custom tags, then filter your library by them.' },
   { icon: '🔖', title: 'Resume Playback', desc: 'Your position is bookmarked automatically as you watch, so you can pick up right where you left off.' },
   { icon: '💬', title: 'Subtitles', desc: 'Subtitles auto-load, and their size, color, and background box are all customizable in Settings.' },
+  { icon: '☸️', title: 'Sync Wheels', desc: "Turn the ship's wheel in the player to line up audio or subtitles with the picture, then save it — with your soundtrack and subtitle language — for the whole film or series." },
   { icon: '🎨', title: 'Themes & Scale', desc: 'Choose from several dark and light color themes, and resize the whole interface to taste.' },
   { icon: '⚠️', title: 'Library Health', desc: 'After a scan you are asked about missing files, and can pick exactly which ones to clean. Unplugged drives are never touched.' },
   { icon: '🔍', title: 'Scan on Launch', desc: 'Choose in Settings whether the library is scanned every time the app starts, or only when you ask.' },

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import type { SubtitleFile, MediaStream } from '../../../preload/index.d'
+import type { SubtitleFile, MediaStream, PlaybackPrefs } from '../../../preload/index.d'
 import { useStore } from '../store'
+import ShipWheel, { WheelArt } from '../components/ShipWheel'
 
 interface PlayerState {
   path: string
@@ -23,6 +24,11 @@ interface VttCue {
 
 const PRESET_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2]
 const HIDE_DELAY = 3000
+const AUDIO_SYNC_STEP = 0.05
+const AUDIO_SYNC_MAX = 30
+const SUB_SYNC_MAX = 300
+// Changing the audio offset restarts ffmpeg, so wait for the wheel to settle first
+const AUDIO_RESTART_DELAY_MS = 700
 // Grace period before declaring a file genuinely missing — a slow-to-mount
 // storage device can look identical to a deleted file for the first few seconds.
 const NOT_FOUND_RETRY_DELAYS_MS = [1000, 2000, 3000]
@@ -40,11 +46,24 @@ function formatTime(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
-function mediaUrl(filePath: string, audioIdx = 0, startSec = 0, forceTranscode = false, retry = 0): string {
+// Track keys saved per film/series. Audio: stream language (or position when untagged).
+// Subtitles: embedded language, else the external file's suffix (e.g. "en", "English").
+const audioKey = (s: MediaStream, i: number): string => s.lang || `#${i}`
+const subKey = (s: SubtitleFile): string => s.lang || s.label
+// "eng", "en", "en.forced", "English" → "en", so embedded and external tracks can match each other
+const langStem = (key: string): string => (key.toLowerCase().match(/^[a-z]+/)?.[0] ?? key).slice(0, 2)
+
+function findSubForKey(subs: SubtitleFile[], key: string): number {
+  const exact = subs.findIndex((s) => subKey(s) === key)
+  return exact !== -1 ? exact : subs.findIndex((s) => langStem(subKey(s)) === langStem(key))
+}
+
+function mediaUrl(filePath: string, audioIdx = 0, startSec = 0, forceTranscode = false, retry = 0, audioOffset = 0): string {
   if (!filePath) return ''
   const params = new URLSearchParams({ path: filePath, audioIdx: String(audioIdx) })
   if (startSec > 0) params.set('startSec', String(startSec))
   if (forceTranscode) params.set('transcode', '1')
+  if (audioOffset !== 0) params.set('audioOffset', String(audioOffset))
   if (retry > 0) params.set('r', String(retry)) // forces a fresh request when nothing else changed
   return `media://local/?${params.toString()}`
 }
@@ -105,7 +124,6 @@ export default function PlayerScreen() {
   const [subtitles, setSubtitles] = useState<SubtitleFile[]>([])
   const [activeSubIdx, setActiveSubIdx] = useState(-1) // -1 = off
   const lastSubIdxRef = useRef(-1) // remembers last non-off track for the C toggle shortcut
-  const [showSubMenu, setShowSubMenu] = useState(false)
   const [activeCues, setActiveCues] = useState<VttCue[]>([])
   const [currentCueText, setCurrentCueText] = useState<string | null>(null)
   const [subOffset, setSubOffset] = useState(0) // seconds; positive = delay, negative = advance
@@ -113,7 +131,13 @@ export default function PlayerScreen() {
 
   const [audioStreams, setAudioStreams] = useState<MediaStream[]>([])
   const [activeAudioIdx, setActiveAudioIdx] = useState(0)
-  const [showAudioMenu, setShowAudioMenu] = useState(false)
+  const [showHelm, setShowHelm] = useState(false)
+  const [helmTab, setHelmTab] = useState<'audio' | 'subtitles'>('audio')
+  const [audioOffset, setAudioOffset] = useState(0) // what the wheel shows; positive = audio later
+  const [streamAudioOffset, setStreamAudioOffset] = useState(0) // what the running stream uses
+  const [syncLoaded, setSyncLoaded] = useState(false) // holds the stream back so a saved offset needs no restart
+  // Where the offsets can be saved (the movie, or the episode's show) and what's stored there
+  const [syncTarget, setSyncTarget] = useState<(PlaybackPrefs & { id: number; type: string }) | null>(null)
 
   const [videoError, setVideoError] = useState<string | null>(null)
   const [bookmarkToast, setBookmarkToast] = useState(false)
@@ -141,7 +165,7 @@ export default function PlayerScreen() {
   const playingRef = useRef(false)
   const autoSubDoneRef = useRef(false)
 
-  const src = mediaUrl(path, activeAudioIdx, isTranscoded ? seekOffset : 0, forceTranscode, retryKey)
+  const src = syncLoaded ? mediaUrl(path, activeAudioIdx, isTranscoded ? seekOffset : 0, forceTranscode, retryKey, streamAudioOffset) : ''
 
   // ── Sync play/pause/volume/speed to the video element ─────────────────────
   useEffect(() => {
@@ -202,8 +226,70 @@ export default function PlayerScreen() {
     setForceTranscode(false)
     recoveredAtRef.current = 0
     window.api.getDuration(path).then((dur) => { if (dur > 0) setDuration(dur) })
-    window.api.needsTranscode(path, 0).then(setIsTranscoded)
+    setSyncLoaded(false)
+    autoSubDoneRef.current = false
+    // Saved prefs and audio tracks both arrive before the stream starts, so neither needs a restart
+    const sync = Promise.all([
+      window.api.getPlaybackSync(path).catch(() => null),
+      window.api.getStreams(path).catch(() => [] as MediaStream[])
+    ]).then(([saved, streams]) => {
+      const audio = streams.filter((s) => s.codecType === 'audio')
+      const audioIdx = saved?.audio_lang ? Math.max(0, audio.findIndex((s, i) => audioKey(s, i) === saved.audio_lang)) : 0
+      setAudioStreams(audio)
+      setActiveAudioIdx(audioIdx)
+      setSyncTarget(saved && { ...saved, id: saved.media_id })
+      setAudioOffset(saved?.audio_offset ?? 0)
+      setStreamAudioOffset(saved?.audio_offset ?? 0)
+      setSubOffset(saved?.subtitle_offset ?? 0)
+      if (saved?.audio_offset) setForceTranscode(true)
+      setSyncLoaded(true)
+      return { saved, audioIdx }
+    })
+    sync.then(({ saved, audioIdx }) => window.api.needsTranscode(path, audioIdx).then((transcode) => {
+      setIsTranscoded(transcode || !!saved?.audio_offset)
+    }))
   }, [path])
+
+  const currentPrefs: PlaybackPrefs = {
+    audio_offset: audioOffset,
+    subtitle_offset: subOffset,
+    audio_lang: audioStreams[activeAudioIdx] ? audioKey(audioStreams[activeAudioIdx], activeAudioIdx) : null,
+    subtitle_lang: activeSubIdx === -1 ? '' : subtitles[activeSubIdx] ? subKey(subtitles[activeSubIdx]) : null
+  }
+  const saveSync = (): void => {
+    if (!syncTarget) return
+    const prefs = currentPrefs
+    window.api.savePlaybackSync(syncTarget.id, prefs)
+      .then(() => setSyncTarget({ ...syncTarget, ...prefs }))
+      .catch(() => {})
+  }
+  const syncIsSaved = syncTarget != null &&
+    (Object.keys(currentPrefs) as (keyof PlaybackPrefs)[]).every((k) => syncTarget[k] === currentPrefs[k])
+  const syncNoun = syncTarget?.type === 'movie' ? 'film' : 'series'
+  const syncSaveRow = syncTarget ? (
+    <button className="track-menu-item helm-save" disabled={syncIsSaved} onClick={saveSync}>
+      {syncIsSaved ? `✓ Logged for this ${syncNoun}` : `Save for ${syncNoun}`}
+    </button>
+  ) : (
+    <p className="helm-hint">For this voyage only.</p>
+  )
+
+  // ── Restart the stream once the audio wheel settles ────────────────────────
+  // ffmpeg applies the offset, so direct-played files move to the transcode path for good:
+  // switching back mid-session would need a second restart for no benefit.
+  useEffect(() => {
+    if (audioOffset === streamAudioOffset) return
+    const timer = setTimeout(() => {
+      freezeFrame()
+      seekingRef.current = true
+      lastSeekTimeRef.current = Date.now()
+      setSeekOffset(Math.floor(seekOffsetRef.current + (videoRef.current?.currentTime ?? 0)))
+      setForceTranscode(true)
+      setIsTranscoded(true)
+      setStreamAudioOffset(audioOffset)
+    }, AUDIO_RESTART_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [audioOffset, streamAudioOffset])
 
   // ── Deferred error reporting ───────────────────────────────────────────────
   // Seeks and stream restarts throw transient errors that resolve on their own, so only
@@ -231,9 +317,6 @@ export default function PlayerScreen() {
   // ── Load streams (audio tracks + subtitle tracks) ──────────────────────────
   useEffect(() => {
     if (!path) return
-    window.api.getStreams(path).then((streams) => {
-      setAudioStreams(streams.filter((s) => s.codecType === 'audio'))
-    })
     window.api.getSubtitles(path).then((subs) => {
       setSubtitles(subs)
     })
@@ -276,16 +359,18 @@ export default function PlayerScreen() {
   // ── Auto-select first subtitle on load ────────────────────────────────────
   // Per-series override takes priority: 1 = on, 0 = off, null/undefined = use global
   const effectiveAutoSub = autoSubtitleOverride != null ? Boolean(autoSubtitleOverride) : settings.auto_subtitle
+  // A subtitle choice saved for the film/series wins; if its language isn't here, fall back to auto.
   useEffect(() => {
-    if (autoSubDoneRef.current || !effectiveAutoSub || subtitles.length === 0) return
+    if (autoSubDoneRef.current || !syncLoaded || subtitles.length === 0) return
+    const savedKey = syncTarget?.subtitle_lang
+    const savedIdx = savedKey ? findSubForKey(subtitles, savedKey) : -1
+    if (savedKey === '' || (savedIdx === -1 && !effectiveAutoSub)) return
     autoSubDoneRef.current = true
-    if (subtitles[0].streamIndex != null) {
-      activateEmbeddedSub(0)
-    } else {
-      setActiveSubIdx(0)
-    }
+    const idx = savedIdx === -1 ? 0 : savedIdx
+    if (subtitles[idx].streamIndex != null) activateEmbeddedSub(idx)
+    else setActiveSubIdx(idx)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subtitles.length, effectiveAutoSub])
+  }, [subtitles.length, effectiveAutoSub, syncLoaded])
 
   // ── Auto-save bookmark every 10s ──────────────────────────────────────────
   useEffect(() => {
@@ -355,22 +440,26 @@ export default function PlayerScreen() {
     }
   }
 
+  // Capture current frame before the stream restarts so the screen doesn't go black
+  const freezeFrame = (): void => {
+    const video = videoRef.current
+    const canvas = frameCanvasRef.current
+    if (video && canvas && video.videoWidth > 0 && video.readyState >= 2) {
+      canvas.width = video.videoWidth
+      canvas.height = video.videoHeight
+      try {
+        canvas.getContext('2d')?.drawImage(video, 0, 0)
+        setShowFrozenFrame(true)
+      } catch { /* cross-origin restriction — skip freeze */ }
+    }
+  }
+
   const seekTo = useCallback((targetSec: number) => {
     const clamped = Math.max(0, Math.min(duration, targetSec))
     if (duration > 0) setPlayed(clamped / duration)
     lastSeekTimeRef.current = Date.now()
     if (isTranscoded) {
-      // Capture current frame before the stream restarts so the screen doesn't go black
-      const video = videoRef.current
-      const canvas = frameCanvasRef.current
-      if (video && canvas && video.videoWidth > 0 && video.readyState >= 2) {
-        canvas.width = video.videoWidth
-        canvas.height = video.videoHeight
-        try {
-          canvas.getContext('2d')?.drawImage(video, 0, 0)
-          setShowFrozenFrame(true)
-        } catch { /* cross-origin restriction — skip freeze */ }
-      }
+      freezeFrame()
       seekingRef.current = true
       setSeekOffset(Math.floor(clamped))
     } else {
@@ -458,7 +547,6 @@ export default function PlayerScreen() {
   }
 
   const selectSubtitle = (idx: number) => {
-    setShowSubMenu(false)
     if (subtitles[idx]?.streamIndex != null) {
       activateEmbeddedSub(idx)
     } else {
@@ -473,11 +561,9 @@ export default function PlayerScreen() {
       setActiveSubIdx(prev.length)
       return [...prev, sub]
     })
-    setShowSubMenu(false)
   }
 
   const selectAudio = (idx: number) => {
-    setShowAudioMenu(false)
     if (idx === activeAudioIdx) return
     const actualSec = seekOffset + (videoRef.current?.currentTime ?? 0)
     setHasStarted(false)
@@ -528,8 +614,8 @@ export default function PlayerScreen() {
           }
           break
         case 'Escape':
-          if (showSpeedMenu || showSubMenu || showAudioMenu) {
-            setShowSpeedMenu(false); setShowSubMenu(false); setShowAudioMenu(false)
+          if (showSpeedMenu || showHelm) {
+            setShowSpeedMenu(false); setShowHelm(false)
           } else if (document.fullscreenElement) {
             document.exitFullscreen()
           } else {
@@ -540,7 +626,7 @@ export default function PlayerScreen() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [showResumePrompt, showMarkWatchedPrompt, skip, showSpeedMenu, showSubMenu, showAudioMenu, tryExit, audioStreams, activeAudioIdx, subtitles, activeSubIdx, selectAudio, selectSubtitle])
+  }, [showResumePrompt, showMarkWatchedPrompt, skip, showSpeedMenu, showHelm, tryExit, audioStreams, activeAudioIdx, subtitles, activeSubIdx, selectAudio, selectSubtitle])
 
   if (!path) {
     return (
@@ -551,8 +637,7 @@ export default function PlayerScreen() {
   }
 
   const bookmarkFrac = bookmark != null && duration > 0 ? bookmark / duration : null
-  const activeSubLabel = activeSubIdx === -1 ? 'CC' : (subtitles[activeSubIdx]?.label ?? 'CC')
-  const activeAudioLabel = audioStreams[activeAudioIdx]?.lang?.toUpperCase() ?? 'Audio'
+  const activeHelmTab = audioStreams.length > 0 ? helmTab : 'subtitles'
 
   return (
     <div
@@ -560,11 +645,12 @@ export default function PlayerScreen() {
       ref={containerRef}
       onMouseMove={showControls}
       onFocus={showControls}
+      onWheel={showControls}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest('.player-controls')) return
         if ((e.target as HTMLElement).closest('.player-back-btn')) return
         if ((e.target as HTMLElement).closest('.resume-prompt')) return
-        if (showSubMenu || showAudioMenu) { setShowSubMenu(false); setShowAudioMenu(false); return }
+        if (showHelm) { setShowHelm(false); return }
         setPlaying((p) => !p)
       }}
       onDoubleClick={(e) => {
@@ -840,7 +926,7 @@ export default function PlayerScreen() {
             <div className="player-menu-wrap" style={{ position: 'relative' }}>
               <button
                 className="speed-btn"
-                onClick={() => { setShowSpeedMenu((v) => !v); setShowSubMenu(false); setShowAudioMenu(false) }}
+                onClick={() => { setShowSpeedMenu((v) => !v); setShowHelm(false) }}
               >
                 {Number.isInteger(speed) ? speed : parseFloat(speed.toFixed(2))}×
               </button>
@@ -888,123 +974,116 @@ export default function PlayerScreen() {
               )}
             </div>
 
-            {/* Audio track selector */}
-            {audioStreams.length > 1 && (
-              <div className="player-menu-wrap" style={{ position: 'relative' }}>
-                <button
-                  className={`player-btn sub-btn ${activeAudioIdx > 0 ? 'active' : ''}`}
-                  onClick={() => { setShowAudioMenu((v) => !v); setShowSubMenu(false); setShowSpeedMenu(false) }}
-                  title="Select audio track"
-                >
-                  {activeAudioLabel}
-                </button>
-                {showAudioMenu && (
-                  <div className="player-track-menu">
-                    {audioStreams.map((s, i) => (
-                      <button
-                        key={i}
-                        className={`track-menu-item ${i === activeAudioIdx ? 'active' : ''}`}
-                        onClick={() => selectAudio(i)}
-                      >
-                        {s.lang ? s.lang.toUpperCase() : `Track ${i + 1}`}
-                        <span className="track-codec">{s.codecName}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Subtitle selector */}
-            {(
-              <div className="player-menu-wrap" style={{ position: 'relative' }}>
-                <button
-                  className={`player-btn sub-btn ${activeSubIdx !== -1 ? 'active' : ''}`}
-                  onClick={() => { setShowSubMenu((v) => !v); setShowAudioMenu(false); setShowSpeedMenu(false) }}
-                  title="Select subtitles"
-                >
-                  {activeSubLabel}
-                </button>
-                {showSubMenu && (
-                  <div className="player-track-menu">
-                    <button
-                      className={`track-menu-item ${activeSubIdx === -1 ? 'active' : ''}`}
-                      onClick={() => { setActiveSubIdx(-1); setShowSubMenu(false) }}
-                    >
-                      Off
-                    </button>
-                    {subtitles.map((s, i) => (
-                      <button
-                        key={i}
-                        className={`track-menu-item ${i === activeSubIdx ? 'active' : ''}`}
-                        onClick={() => selectSubtitle(i)}
-                      >
-                        {s.label}
-                        {s.streamIndex != null && <span className="track-codec">embedded</span>}
-                      </button>
-                    ))}
-                    <button
-                      className="track-menu-item"
-                      style={{ color: 'rgba(255,255,255,0.55)', fontSize: 12 }}
-                      onClick={handleImportSubtitle}
-                    >
-                      + Import from file…
-                    </button>
-                    <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', padding: '6px 10px 4px', display: 'flex', flexDirection: 'column', gap: 6 }} onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)', flex: 1 }}>Sync</span>
-                        <button
-                          className="track-menu-item"
-                          style={{ padding: '2px 8px', minWidth: 'unset', flex: 'none' }}
-                          onClick={() => { const step = parseFloat(syncStepInput) || settings.subtitle_sync_step || 0.5; setSubOffset((o) => Math.round((o - step) * 100) / 100) }}
-                          title="Earlier (−step)"
-                        >←</button>
-                        <span
-                          style={{ fontSize: 12, minWidth: 48, textAlign: 'center', cursor: 'pointer', color: subOffset !== 0 ? '#f0c040' : 'rgba(255,255,255,0.7)' }}
-                          title="Click to reset"
-                          onClick={() => setSubOffset(0)}
-                        >
-                          {subOffset > 0 ? '+' : ''}{subOffset.toFixed(1)}s
-                        </span>
-                        <button
-                          className="track-menu-item"
-                          style={{ padding: '2px 8px', minWidth: 'unset', flex: 'none' }}
-                          onClick={() => { const step = parseFloat(syncStepInput) || settings.subtitle_sync_step || 0.5; setSubOffset((o) => Math.round((o + step) * 100) / 100) }}
-                          title="Later (+step)"
-                        >→</button>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)', flex: 1 }}>Step</span>
-                        <input
-                          type="number"
-                          min={0.1}
-                          max={30}
-                          step={0.1}
-                          placeholder={String(settings.subtitle_sync_step ?? 0.5)}
-                          value={syncStepInput}
-                          onChange={(e) => setSyncStepInput(e.target.value)}
-                          onBlur={(e) => {
-                            const v = parseFloat(e.target.value)
-                            if (v >= 0.1 && v <= 30) { saveSettings({ subtitle_sync_step: v }); setSyncStepInput('') }
-                            else setSyncStepInput('')
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              const v = parseFloat(syncStepInput)
-                              if (v >= 0.1 && v <= 30) { saveSettings({ subtitle_sync_step: v }); setSyncStepInput('') }
-                              else setSyncStepInput('')
-                            }
-                            e.stopPropagation()
-                          }}
-                          style={{ width: 56, background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: 3, color: '#fff', fontSize: 12, padding: '3px 6px', outline: 'none' }}
-                        />
-                        <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)' }}>s</span>
-                      </div>
+            {/* Audio and subtitles */}
+            <div className="player-menu-wrap" style={{ position: 'relative' }}>
+              <button
+                className={`player-btn helm-btn ${audioOffset !== 0 || activeAudioIdx > 0 || activeSubIdx !== -1 ? 'active' : ''}`}
+                onClick={() => { setShowHelm((v) => !v); setShowSpeedMenu(false) }}
+                title="Audio & subtitles"
+                aria-label="Audio and subtitles"
+                aria-expanded={showHelm}
+              >
+                <WheelArt />
+              </button>
+              {showHelm && (
+                <div className="player-track-menu helm-panel" onKeyDown={showControls}>
+                  {audioStreams.length > 0 && (
+                    <div className="helm-tabs" role="tablist">
+                      <button role="tab" aria-selected={activeHelmTab === 'audio'} className={`helm-tab ${activeHelmTab === 'audio' ? 'active' : ''}`} onClick={() => setHelmTab('audio')}>Audio</button>
+                      <button role="tab" aria-selected={activeHelmTab === 'subtitles'} className={`helm-tab ${activeHelmTab === 'subtitles' ? 'active' : ''}`} onClick={() => setHelmTab('subtitles')}>Subtitles</button>
                     </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                  {activeHelmTab === 'audio' ? (
+                    <>
+                      <div className="helm-title">Sound the Ship&apos;s Bell</div>
+                      {audioStreams.length > 1 && audioStreams.map((s, i) => (
+                        <button
+                          key={i}
+                          className={`track-menu-item ${i === activeAudioIdx ? 'active' : ''}`}
+                          onClick={() => selectAudio(i)}
+                        >
+                          {s.lang ? s.lang.toUpperCase() : `Track ${i + 1}`}
+                          <span className="track-codec">{s.codecName}</span>
+                        </button>
+                      ))}
+                      <ShipWheel
+                        label="Audio sync"
+                        value={audioOffset}
+                        step={AUDIO_SYNC_STEP}
+                        max={AUDIO_SYNC_MAX}
+                        onChange={setAudioOffset}
+                      />
+                      <p className="helm-hint">Sound comes after the picture? Turn left.</p>
+                      {syncSaveRow}
+                    </>
+                  ) : (
+                    <>
+                      <div className="helm-title">The Captain&apos;s Words</div>
+                        <button
+                          className={`track-menu-item ${activeSubIdx === -1 ? 'active' : ''}`}
+                          onClick={() => setActiveSubIdx(-1)}
+                        >
+                          Off
+                        </button>
+                        {subtitles.map((s, i) => (
+                          <button
+                            key={i}
+                            className={`track-menu-item ${i === activeSubIdx ? 'active' : ''}`}
+                            onClick={() => selectSubtitle(i)}
+                          >
+                            {s.label}
+                            {s.streamIndex != null && <span className="track-codec">embedded</span>}
+                          </button>
+                        ))}
+                        <button
+                          className="track-menu-item"
+                          style={{ color: 'rgba(255,255,255,0.55)', fontSize: 12 }}
+                          onClick={handleImportSubtitle}
+                        >
+                          + Import from file…
+                        </button>
+                        <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', padding: '6px 10px 4px', display: 'flex', flexDirection: 'column', gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                          <ShipWheel
+                            label="Subtitle sync"
+                            value={subOffset}
+                            step={parseFloat(syncStepInput) || settings.subtitle_sync_step || 0.5}
+                            max={SUB_SYNC_MAX}
+                            onChange={setSubOffset}
+                          />
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)', flex: 1 }}>Step</span>
+                            <input
+                              type="number"
+                              min={0.1}
+                              max={30}
+                              step={0.1}
+                              placeholder={String(settings.subtitle_sync_step ?? 0.5)}
+                              value={syncStepInput}
+                              onChange={(e) => setSyncStepInput(e.target.value)}
+                              onBlur={(e) => {
+                                const v = parseFloat(e.target.value)
+                                if (v >= 0.1 && v <= 30) { saveSettings({ subtitle_sync_step: v }); setSyncStepInput('') }
+                                else setSyncStepInput('')
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  const v = parseFloat(syncStepInput)
+                                  if (v >= 0.1 && v <= 30) { saveSettings({ subtitle_sync_step: v }); setSyncStepInput('') }
+                                  else setSyncStepInput('')
+                                }
+                                e.stopPropagation()
+                              }}
+                              style={{ width: 56, background: 'rgba(255,255,255,0.08)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: 3, color: '#fff', fontSize: 12, padding: '3px 6px', outline: 'none' }}
+                            />
+                            <span style={{ fontSize: 11, color: 'rgba(255,255,255,0.5)' }}>s</span>
+                          </div>
+                          {syncSaveRow}
+                        </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
 
             <button
               className={`player-btn${bookmarkToast ? ' bookmark-btn-glow' : ''}`}

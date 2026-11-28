@@ -43,6 +43,14 @@ export interface SubtitleFile {
   label: string
   vttContent?: string
   streamIndex?: number  // for embedded MKV subtitle tracks
+  lang?: string         // embedded tracks only
+}
+
+export interface PlaybackPrefs {
+  audio_offset: number
+  subtitle_offset: number
+  audio_lang: string | null
+  subtitle_lang: string | null
 }
 
 export interface MediaStream {
@@ -113,6 +121,8 @@ export interface OharaAPI {
   saveBookmark: (mediaPath: string, seconds: number) => Promise<void>
   getBookmark: (mediaPath: string) => Promise<Bookmark | null>
   deleteBookmark: (mediaPath: string) => Promise<void>
+  getPlaybackSync: (mediaPath: string) => Promise<(PlaybackPrefs & { media_id: number; type: string }) | null>
+  savePlaybackSync: (mediaId: number, prefs: PlaybackPrefs) => Promise<void>
   markWatched: (mediaPath: string, watched: boolean) => Promise<void>
   updateLastWatched: (mediaPath: string) => Promise<{ mediaId: number; type: string; last_watched_at: string } | null>
   getAllBookmarks: () => Promise<Array<{ media_path: string; timestamp_seconds: number }>>

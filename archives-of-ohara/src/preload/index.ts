@@ -28,6 +28,11 @@ const api = {
   deleteBookmark: (mediaPath: string): Promise<void> =>
     ipcRenderer.invoke('delete-bookmark', mediaPath),
 
+  getPlaybackSync: (mediaPath: string): Promise<unknown | null> =>
+    ipcRenderer.invoke('get-playback-sync', mediaPath),
+  savePlaybackSync: (mediaId: number, prefs: unknown): Promise<void> =>
+    ipcRenderer.invoke('save-playback-sync', mediaId, prefs),
+
   markWatched: (mediaPath: string, watched: boolean): Promise<void> =>
     ipcRenderer.invoke('mark-watched', mediaPath, watched),
   updateLastWatched: (mediaPath: string): Promise<unknown> =>

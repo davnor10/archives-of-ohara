@@ -62,6 +62,14 @@ export interface SubtitleFile {
   label: string
   vttContent?: string
   streamIndex?: number
+  lang?: string
+}
+
+interface PlaybackPrefs {
+  audio_offset: number
+  subtitle_offset: number
+  audio_lang: string | null
+  subtitle_lang: string | null
 }
 
 function srtToVtt(srt: string): string {
@@ -163,6 +171,7 @@ app.whenReady().then(async () => {
       const filePath = urlObj.searchParams.get('path') ?? ''
       const audioIdx = parseInt(urlObj.searchParams.get('audioIdx') ?? '0', 10) || 0
       const startSec = parseFloat(urlObj.searchParams.get('startSec') ?? '0') || 0
+      const audioOffset = parseFloat(urlObj.searchParams.get('audioOffset') ?? '0') || 0
       // Set by the player when direct play failed — route through ffmpeg instead
       const forceTranscode = urlObj.searchParams.get('transcode') === '1'
 
@@ -188,7 +197,7 @@ app.whenReady().then(async () => {
           }
 
           if (ALWAYS_TRANSCODE_EXTS.has(ext) || forceTranscode || needsTranscode(streams, audioIdx)) {
-            const proc = spawnTranscode(filePath, { audioIdx, startSec } as TranscodeOpts, streams)
+            const proc = spawnTranscode(filePath, { audioIdx, startSec, audioOffset } as TranscodeOpts, streams)
             // Collect stderr and count stdout bytes.
             // Only surface an error if < 64KB was produced — the ftyp box is ~24
             // bytes and is written before encoding starts, so a tiny byte count
@@ -400,6 +409,19 @@ app.whenReady().then(async () => {
     db.prepare('DELETE FROM bookmarks WHERE media_path=?').run(mediaPath)
   })
 
+  // Sync offsets live on the movie, or on the parent show so every episode shares them
+  ipcMain.handle('get-playback-sync', (_e, mediaPath: string) => {
+    return db.prepare(`
+      SELECT id AS media_id, type, audio_offset, subtitle_offset, audio_lang, subtitle_lang FROM media_items WHERE path=? AND type='movie'
+      UNION ALL
+      SELECT m.id, m.type, m.audio_offset, m.subtitle_offset, m.audio_lang, m.subtitle_lang FROM episodes e JOIN media_items m ON m.id=e.show_id WHERE e.path=?
+    `).get(mediaPath, mediaPath) ?? null
+  })
+  ipcMain.handle('save-playback-sync', (_e, mediaId: number, p: PlaybackPrefs) => {
+    db.prepare('UPDATE media_items SET audio_offset=?, subtitle_offset=?, audio_lang=?, subtitle_lang=? WHERE id=?')
+      .run(p.audio_offset, p.subtitle_offset, p.audio_lang, p.subtitle_lang, mediaId)
+  })
+
   ipcMain.handle('mark-watched', (_e, mediaPath: string, watched: boolean) => {
     db.prepare('UPDATE episodes SET watched=? WHERE path=?').run(watched ? 1 : 0, mediaPath)
   })
@@ -496,7 +518,7 @@ app.whenReady().then(async () => {
       const subStreams = streams.filter((s) => s.codecType === 'subtitle')
       for (const s of subStreams) {
         const label = s.lang ? `Embedded (${s.lang})` : `Embedded track ${s.index}`
-        external.push({ path: '', label, streamIndex: s.index })
+        external.push({ path: '', label, streamIndex: s.index, lang: s.lang })
       }
     } catch { /* ffmpeg unavailable */ }
     return external

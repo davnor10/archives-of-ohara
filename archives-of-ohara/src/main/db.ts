@@ -72,6 +72,11 @@ try { db.exec('ALTER TABLE media_items ADD COLUMN auto_subtitle INTEGER') } catc
 try { db.exec('ALTER TABLE episodes ADD COLUMN missing_count INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
 try { db.exec('ALTER TABLE media_items ADD COLUMN missing_count INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
 try { db.exec('ALTER TABLE media_items ADD COLUMN is_loose INTEGER NOT NULL DEFAULT 0') } catch { /* column exists */ }
+try { db.exec('ALTER TABLE media_items ADD COLUMN audio_offset REAL NOT NULL DEFAULT 0') } catch { /* column exists */ }
+try { db.exec('ALTER TABLE media_items ADD COLUMN subtitle_offset REAL NOT NULL DEFAULT 0') } catch { /* column exists */ }
+// Saved track choices: language key, NULL = never saved, '' (subtitles only) = off
+try { db.exec('ALTER TABLE media_items ADD COLUMN audio_lang TEXT') } catch { /* column exists */ }
+try { db.exec('ALTER TABLE media_items ADD COLUMN subtitle_lang TEXT') } catch { /* column exists */ }
 
 // Default tags aligned with TMDB genre names (movies + TV combined)
 const DEFAULT_TAGS = [

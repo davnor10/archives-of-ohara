@@ -1,6 +1,6 @@
 # Archives of Ohara
 
-**Version 0.7.2**
+**Version 0.7.3**
 
 A personal media library app for your local TV shows and movies. Browse your collection, watch with a built-in player, manage tags, and let the randomizer pick your next voyage — or even a random episode from a show you're already watching.
 
@@ -75,6 +75,7 @@ That's it. The key is free and has no meaningful rate limits for personal use.
 - **Built-in player** — plays most formats; automatically transcodes incompatible codecs (HEVC, DTS, etc.) on the fly via ffmpeg
 - **Multiple audio tracks** — switch between dubbed and subbed audio tracks mid-playback
 - **Subtitles** — supports external `.srt`/`.vtt` files, embedded MKV tracks, and manual import from any file; configurable size, color, and sync offset
+- **Audio & subtitle sync wheels** — turn a ship's wheel in the player to shift audio or subtitles earlier or later, then save the sync, soundtrack and subtitle language for a whole film or series
 - **Volume boost** — push volume above 100% (up to 200%) via WebAudio for quiet sources
 - **Bookmarks** — automatically saves your position so you can resume where you left off; can be disabled in Settings
 - **Auto-watched** — episodes are marked as watched when you reach the last 10%, so skipping the credits still counts

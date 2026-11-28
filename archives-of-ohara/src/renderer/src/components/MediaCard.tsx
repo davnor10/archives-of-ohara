@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, memo } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, memo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { MediaItem, Episode } from '../../../preload/index.d'
 import PlaceholderPoster from './PlaceholderPoster'
@@ -38,6 +38,28 @@ function MediaCard({ item, hasBookmark, onRemoveBookmark, nextEpisode, onClick }
 
   const itemTagIds = mediaTags[item.id] ?? []
   const itemTags = itemTagIds.map((id) => tags.find((t) => t.id === id)).filter(Boolean) as typeof tags
+
+  // Count tags that actually overflow the single-line row, rather than assuming a fixed number fit.
+  const tagRowRef = useRef<HTMLDivElement>(null)
+  const [hiddenTags, setHiddenTags] = useState(0)
+  useLayoutEffect(() => {
+    const row = tagRowRef.current
+    if (!row) return
+    const measure = () => {
+      const right = row.getBoundingClientRect().right
+      let hidden = 0
+      for (const el of Array.from(row.children) as HTMLElement[]) {
+        const over = el.getBoundingClientRect().right > right + 0.5
+        el.style.visibility = over ? 'hidden' : ''
+        if (over) hidden++
+      }
+      setHiddenTags(hidden)
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(row)
+    return () => ro.disconnect()
+  }, [itemTags.length])
 
   const openTagPicker = (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -97,15 +119,15 @@ function MediaCard({ item, hasBookmark, onRemoveBookmark, nextEpisode, onClick }
             <div className="media-card-duration">{formatDur(item.duration_seconds)}</div>
           )}
           {itemTags.length > 0 && (
-            <div className="media-card-tags">
-              {itemTags.slice(0, 3).map((tag) => (
-                <span key={tag.id} className="card-tag" style={{ color: tagColor(tag.id) }}>
-                  {tag.name}
-                </span>
-              ))}
-              {itemTags.length > 3 && (
-                <span className="card-tag-more">+{itemTags.length - 3}</span>
-              )}
+            <div className="media-card-tags" title={itemTags.map((t) => t.name).join(', ')}>
+              <div className="media-card-tag-row" ref={tagRowRef}>
+                {itemTags.map((tag) => (
+                  <span key={tag.id} className="card-tag" style={{ color: tagColor(tag.id) }}>
+                    {tag.name}
+                  </span>
+                ))}
+              </div>
+              {hiddenTags > 0 && <span className="card-tag-more">+{hiddenTags}</span>}
             </div>
           )}
           <div className="card-actions">
