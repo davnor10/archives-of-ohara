@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
 import { useStore } from '../store'
+import { episodePlayerState } from '../episodeState'
 import type { MediaItem, Episode } from '../../../preload/index.d'
 import PlaceholderPoster from './PlaceholderPoster'
 import TagPicker, { tagColor } from './TagPicker'
@@ -128,18 +129,8 @@ export default function ShowDetail({ show, onClose, initialSeason }: Props) {
 
   const playEpisode = (ep: Episode) => {
     updateLastWatched(ep.path)
-    navigate('/player', {
-      state: {
-        path: ep.path,
-        isEpisode: true,
-        watched: Boolean(ep.watched),
-        durationSeconds: ep.duration_seconds || localDurations[ep.path],
-        showId: show.id,
-        seasonNumber: ep.season,
-        autoSubtitleOverride: show.auto_subtitle ?? null,
-        title: `${displayTitle} - ${ep.season > 0 && seasons.length > 1 ? `S${String(ep.season).padStart(2, '0')}` : ''}${ep.episode_number != null ? `E${String(ep.episode_number).padStart(2, '0')}` : ''} ${ep.title ?? ''}`.trim()
-      }
-    })
+    const state = episodePlayerState(show, ep, eps)
+    navigate('/player', { state: { ...state, durationSeconds: state.durationSeconds || localDurations[ep.path] } })
   }
 
   const formatDur = (sec: number | undefined): string => {

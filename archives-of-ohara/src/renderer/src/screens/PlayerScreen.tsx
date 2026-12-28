@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import type { SubtitleFile, MediaStream, PlaybackPrefs } from '../../../preload/index.d'
 import { useStore } from '../store'
+import { episodePlayerState } from '../episodeState'
 import ShipWheel, { WheelArt } from '../components/ShipWheel'
 
 interface PlayerState {
@@ -14,6 +15,8 @@ interface PlayerState {
   showId?: number
   seasonNumber?: number
   autoSubtitleOverride?: number | null
+  // Carried over from the previous episode by the next-episode buttons
+  carry?: { volume: number; muted: boolean; speed: number }
 }
 
 interface VttCue {
@@ -97,24 +100,27 @@ export default function PlayerScreen() {
   const location = useLocation()
   const navigate = useNavigate()
   const state = location.state as PlayerState | null
-  const { path, title, isEpisode, watched: initialWatched, durationSeconds, showId, seasonNumber, autoSubtitleOverride } = state ?? { path: '', title: '' }
-  const { settings, saveSettings, updateLastWatched, loadBookmarks, setEpisodeWatched } = useStore()
+  const { path, title, isEpisode, watched: initialWatched, durationSeconds, showId, seasonNumber, autoSubtitleOverride, carry } = state ?? { path: '', title: '' }
+  const { settings, saveSettings, updateLastWatched, loadBookmarks, setEpisodeWatched, shows, episodes, loadEpisodes } = useStore()
+  const showEpisodes = showId != null ? episodes[showId] : undefined
+  const show = shows.find((s) => s.id === showId)
+  const epIdx = showEpisodes?.findIndex((e) => e.path === path) ?? -1
+  const nextEp = show && showEpisodes && epIdx !== -1 ? showEpisodes[epIdx + 1] : undefined
   const lastWatchedCalledRef = useRef(false)
 
   const videoRef = useRef<HTMLVideoElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
   const frameCanvasRef = useRef<HTMLCanvasElement>(null)
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [playing, setPlaying] = useState(false)
   const [played, setPlayed] = useState(0)
   const [duration, setDuration] = useState(durationSeconds ?? 0)
-  const [volume, setVolume] = useState(0.8)
-  const [muted, setMuted] = useState(false)
-  const [speed, setSpeed] = useState(1)
+  const [volume, setVolume] = useState(carry?.volume ?? 0.8)
+  const [muted, setMuted] = useState(carry?.muted ?? false)
+  const [speed, setSpeed] = useState(carry?.speed ?? 1)
   const [showSpeedMenu, setShowSpeedMenu] = useState(false)
   const [customSpeedInput, setCustomSpeedInput] = useState('')
-  const [fullscreen, setFullscreen] = useState(false)
+  const [fullscreen, setFullscreen] = useState(() => document.fullscreenElement != null)
   const [controlsVisible, setControlsVisible] = useState(true)
 
   const [bookmark, setBookmark] = useState<number | null>(null)
@@ -149,6 +155,7 @@ export default function PlayerScreen() {
   const errorCheckIdRef = useRef(0)
   const [showFrozenFrame, setShowFrozenFrame] = useState(false)
   const endedRef = useRef(false)
+  const [showEnded, setShowEnded] = useState(false)
   const seekingRef = useRef(false)
   const pendingNavRef = useRef<(() => void) | null>(null)
   const [showMarkWatchedPrompt, setShowMarkWatchedPrompt] = useState(false)
@@ -195,6 +202,7 @@ export default function PlayerScreen() {
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
+    video.defaultPlaybackRate = speed // survives src changes, which reset playbackRate
     video.playbackRate = speed
   }, [speed])
 
@@ -204,6 +212,11 @@ export default function PlayerScreen() {
   useEffect(() => { seekOffsetRef.current = seekOffset }, [seekOffset])
   useEffect(() => { autoBookmarkRef.current = settings.auto_bookmark }, [settings.auto_bookmark])
   useEffect(() => { playingRef.current = playing }, [playing])
+
+  // A library scan empties the episode cache, so reload whenever it goes missing
+  useEffect(() => {
+    if (showId != null && !showEpisodes) loadEpisodes(showId)
+  }, [showId, showEpisodes, loadEpisodes])
 
   // ── Load bookmark ──────────────────────────────────────────────────────────
   useEffect(() => {
@@ -432,7 +445,8 @@ export default function PlayerScreen() {
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
-      containerRef.current?.requestFullscreen()
+      // The whole page, not the player: the player remounts on next episode, which would drop fullscreen
+      document.documentElement.requestFullscreen()
       setFullscreen(true)
     } else {
       document.exitFullscreen()
@@ -456,6 +470,7 @@ export default function PlayerScreen() {
 
   const seekTo = useCallback((targetSec: number) => {
     const clamped = Math.max(0, Math.min(duration, targetSec))
+    setShowEnded(false)
     if (duration > 0) setPlayed(clamped / duration)
     lastSeekTimeRef.current = Date.now()
     if (isTranscoded) {
@@ -479,23 +494,35 @@ export default function PlayerScreen() {
   }, [isTranscoded, seekOffset, seekTo])
 
   const doNavigateBack = useCallback(() => {
+    if (document.fullscreenElement) document.exitFullscreen()
     if (isEpisode && showId) navigate('/shows', { state: { selectedShow: showId, selectedSeason: seasonNumber } })
     else navigate(-1)
   }, [isEpisode, showId, seasonNumber, navigate])
 
-  const tryExit = useCallback(() => {
+  // Leave this video, first offering to mark it watched when near the end
+  const leaveVia = useCallback((nav: () => void) => {
     const dur = durationRef.current
     const video = videoRef.current
     const sec = video ? seekOffsetRef.current + video.currentTime : playedRef.current * dur
     const remaining = dur - sec
     if (isEpisode && !initialWatched && !endedRef.current && dur > 0 && (remaining < 300 || sec / dur >= 0.75)) {
-      pendingNavRef.current = doNavigateBack
+      pendingNavRef.current = nav
       setShowMarkWatchedPrompt(true)
       setPlaying(false)
     } else {
-      doNavigateBack()
+      nav()
     }
-  }, [isEpisode, initialWatched, doNavigateBack])
+  }, [isEpisode, initialWatched])
+
+  const tryExit = useCallback(() => leaveVia(doNavigateBack), [leaveVia, doNavigateBack])
+
+  const playNext = () => {
+    if (!show || !showEpisodes || !nextEp) return
+    // ponytail: boost above 100% isn't carried, it needs a WebAudio graph that can block playback at mount
+    const carry = { volume: Math.min(volume, 1), muted, speed }
+    const state = { ...episodePlayerState(show, nextEp, showEpisodes), carry }
+    leaveVia(() => navigate('/player', { replace: true, state }))
+  }
 
   const handleSeekClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -518,6 +545,7 @@ export default function PlayerScreen() {
 
   const handleEnded = () => {
     endedRef.current = true
+    setShowEnded(true)
     setPlaying(false)
     if (path) window.api.deleteBookmark(path)
     if (isEpisode && path) {
@@ -642,7 +670,6 @@ export default function PlayerScreen() {
   return (
     <div
       className="player-screen"
-      ref={containerRef}
       onMouseMove={showControls}
       onFocus={showControls}
       onWheel={showControls}
@@ -757,6 +784,7 @@ export default function PlayerScreen() {
           }}
           onSeeked={() => { if (!isTranscoded) seekingRef.current = false }}
           onEnded={handleEnded}
+          onPlaying={() => setShowEnded(false)}
         />
 
         {/* Frozen frame shown during transcoded seek */}
@@ -830,6 +858,21 @@ export default function PlayerScreen() {
           </div>
         )}
 
+        {showEnded && nextEp && !showMarkWatchedPrompt && (
+          <div className="resume-prompt" onClick={(e) => e.stopPropagation()}>
+            <h3>Next Episode</h3>
+            <p>
+              {nextEp.episode_number != null ? `Episode ${nextEp.episode_number}` : ''}
+              {nextEp.episode_number != null && nextEp.title ? ' - ' : ''}
+              {nextEp.title ?? ''}
+            </p>
+            <div className="resume-actions">
+              <button className="btn btn-ghost" onClick={doNavigateBack}>Back to Series</button>
+              <button className="btn btn-primary" autoFocus onClick={playNext}>▶ Continue</button>
+            </div>
+          </div>
+        )}
+
         {bookmarkToast && (
           <div className="bookmark-toast">
             🔖 Bookmarked
@@ -869,6 +912,9 @@ export default function PlayerScreen() {
             </button>
             <button className="player-btn" style={{ fontSize: 16 }} onClick={() => skip(-10)}>⏪</button>
             <button className="player-btn" style={{ fontSize: 16 }} onClick={() => skip(10)}>⏩</button>
+            {nextEp && (
+              <button className="player-btn" style={{ fontSize: 16 }} onClick={playNext} title="Next episode" aria-label="Next episode">⏭</button>
+            )}
 
             <span className="player-time">
               {formatTime(played * duration)} / {formatTime(duration)}

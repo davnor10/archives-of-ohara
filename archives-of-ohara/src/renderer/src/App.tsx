@@ -79,7 +79,7 @@ function AppRoutes() {
               />
               <Route path="/shows" element={<SeriesScreen />} />
               <Route path="/movies" element={<MoviesScreen />} />
-              <Route path="/player" element={<PlayerScreen />} />
+              <Route path="/player" element={<PlayerScreen key={location.key} />} />
               <Route path="/settings" element={<SettingsScreen />} />
             </Routes>
           </AnimatePresence>

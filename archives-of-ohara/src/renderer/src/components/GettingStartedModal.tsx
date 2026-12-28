@@ -22,6 +22,7 @@ const FEATURES: { icon: string; title: string; desc: string }[] = [
   { icon: '🎲', title: 'Set Sail', desc: "Randomly pick something to watch from your library, optionally filtered by tags or favorites." },
   { icon: '🏷️', title: 'Tags & Filters', desc: 'Organize your shows and movies with built-in and custom tags, then filter your library by them.' },
   { icon: '🔖', title: 'Resume Playback', desc: 'Your position is bookmarked automatically as you watch, so you can pick up right where you left off.' },
+  { icon: '⏭️', title: 'Next Episode', desc: 'Jump to the next episode from the player bar, or from the prompt when an episode ends.' },
   { icon: '💬', title: 'Subtitles', desc: 'Subtitles auto-load, and their size, color, and background box are all customizable in Settings.' },
   { icon: '☸️', title: 'Sync Wheels', desc: "Turn the ship's wheel in the player to line up audio or subtitles with the picture, then save it — with your soundtrack and subtitle language — for the whole film or series." },
   { icon: '🎨', title: 'Themes & Scale', desc: 'Choose from several dark and light color themes, and resize the whole interface to taste.' },
